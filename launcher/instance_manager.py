@@ -1,17 +1,15 @@
-
 import json
 import os
 import random
 import shutil
-
 from pathlib import Path
 from uuid import uuid4
 from datetime import datetime, timezone
 
 
 class InstanceManager:
+    """Create, store, list, and delete Totor's Launcher instances."""
 
-    # Possible automatically generated instance names
     FISH_NAMES = [
         "Clownfish",
         "Pufferfish",
@@ -36,270 +34,212 @@ class InstanceManager:
     ]
 
     def __init__(self):
+        # Store launcher data in the current user's Documents folder.
+        self.data_directory = Path.home() / "Documents" / "Totor's Launcher"
+        self.instances_directory = self.data_directory / "instances"
+        self.index_file = self.data_directory / "instances.json"
 
-        # Store launcher data in the user's Documents folder
-        self.data_directory = (
-            Path.home() / "Documents" / "Totor's Launcher"
-        )
+        self.instances_directory.mkdir(parents=True, exist_ok=True)
 
-        self.instances_directory = (
-            self.data_directory / "instances"
-        )
-
-        self.index_file = (
-            self.data_directory / "instances.json"
-        )
-
-        # Create the required directories
-        self.instances_directory.mkdir(
-            parents=True,
-            exist_ok=True
-        )
-
-        # Copy existing data from the old AppData location
+        # Preserve data from the earlier AppData location, if present.
         self._migrate_old_data()
 
-        # Create an empty database if one doesn't exist
         if not self.index_file.exists():
             self._save_instances([])
 
     def _migrate_old_data(self):
-
-        # Find the previous AppData location
+        """Copy the old AppData database and instance folders to Documents."""
         appdata = os.getenv("APPDATA")
-
         if not appdata:
             return
 
-        old_directory = (
-            Path(appdata) / "Totor's Launcher"
-        )
-
+        old_directory = Path(appdata) / "Totor's Launcher"
         old_index = old_directory / "instances.json"
-        old_instances = old_directory / "instances"
+        old_instances_directory = old_directory / "instances"
 
-        # Only migrate if Documents doesn't already have a database
-        if self.index_file.exists():
+        # Do not overwrite an existing Documents database.
+        if self.index_file.exists() or not old_index.is_file():
             return
 
-        if not old_index.exists():
-            return
-
-        # Read the old instance database
-        with open(old_index, "r", encoding="utf-8") as file:
-            instances = json.load(file)
+        try:
+            with old_index.open("r", encoding="utf-8") as file:
+                instances = json.load(file)
+        except (json.JSONDecodeError, OSError) as error:
+            raise RuntimeError(f"Could not read the previous instance database: {error}") from error
 
         if not isinstance(instances, list):
-            raise ValueError("Invalid old instance database.")
+            raise ValueError("The previous instance database must contain a list.")
 
-        # Copy each instance into the new location
         for instance in instances:
+            if not isinstance(instance, dict):
+                continue
 
             instance_id = instance.get("id")
-
             if not instance_id:
                 continue
 
-            old_instance = old_instances / instance_id
-            new_instance = self.instances_directory / instance_id
+            old_instance_folder = old_instances_directory / str(instance_id)
+            new_instance_folder = self.instances_directory / str(instance_id)
 
-            if old_instance.exists() and not new_instance.exists():
+            if old_instance_folder.is_dir() and not new_instance_folder.exists():
+                shutil.copytree(old_instance_folder, new_instance_folder)
 
-                shutil.copytree(
-                    old_instance,
-                    new_instance
-                )
+            # Update the saved path to the new Documents location.
+            instance["game_directory"] = str(new_instance_folder / "game")
 
-            # Update the saved game directory
-            instance["game_directory"] = str(
-                new_instance / "game"
-            )
-
-        # Save the migrated database
         self._save_instances(instances)
-
         print("Previous launcher data migrated to Documents!")
 
     def _load_instances(self):
-
-        # Load the instance database
-        with open(self.index_file, "r", encoding="utf-8") as file:
-
-            instances = json.load(file)
+        """Read and validate the instance index."""
+        try:
+            with self.index_file.open("r", encoding="utf-8") as file:
+                instances = json.load(file)
+        except json.JSONDecodeError as error:
+            raise RuntimeError(
+                f"The instance database contains invalid JSON: {error}"
+            ) from error
+        except OSError as error:
+            raise RuntimeError(f"Could not read the instance database: {error}") from error
 
         if not isinstance(instances, list):
-            raise ValueError("Invalid instance database.")
+            raise ValueError("The instance database must contain a list.")
+
+        if not all(isinstance(instance, dict) for instance in instances):
+            raise ValueError("The instance database contains an invalid entry.")
 
         return instances
 
     def _save_instances(self, instances):
+        """Write the instance index safely using a temporary file."""
+        self.data_directory.mkdir(parents=True, exist_ok=True)
+        temporary_file = self.index_file.with_suffix(".json.tmp")
 
-        # Save instance information as JSON
-        with open(self.index_file, "w", encoding="utf-8") as file:
+        with temporary_file.open("w", encoding="utf-8") as file:
+            json.dump(instances, file, indent=4, ensure_ascii=False)
 
-            json.dump(
-                instances,
-                file,
-                indent=4,
-                ensure_ascii=False
-            )
+        temporary_file.replace(self.index_file)
 
+    def get_instances(self):
+        """Return registered instances whose game directories still exist.
 
-def get_instances(self):
+        If a user manually removes an instance's game folder, that entry is
+        removed from the database the next time instances are loaded.
+        """
+        instances = self._load_instances()
+        valid_instances = []
 
-    instances = self._load_instances()
-    valid_instances = []
+        for instance in instances:
+            game_directory_value = instance.get("game_directory")
+            if not game_directory_value:
+                print(f"Removing instance with no game directory: {instance.get('name', 'Unknown')}")
+                continue
 
-    for instance in instances:
+            game_directory = Path(game_directory_value)
+            if game_directory.is_dir():
+                valid_instances.append(instance)
+                continue
 
-        game_directory = instance.get("game_directory")
+            print(f"Removing missing instance: {instance.get('name', 'Unknown')}")
 
-        # Check whether the actual game folder exists
-        if game_directory and Path(game_directory).is_dir():
+            instance_id = instance.get("id")
+            if instance_id:
+                instance_folder = self.instances_directory / str(instance_id)
+                # Only remove a folder directly inside our instances directory.
+                if instance_folder.resolve().parent == self.instances_directory.resolve():
+                    if instance_folder.is_dir():
+                        shutil.rmtree(instance_folder)
+                    elif instance_folder.is_file():
+                        instance_folder.unlink()
 
-            valid_instances.append(instance)
+        if len(valid_instances) != len(instances):
+            self._save_instances(valid_instances)
 
-        else:
+        return valid_instances
 
-            print(
-                f"Removing missing instance: {instance['name']}"
-            )
+    def delete_instance(self, instance_id):
+        """Delete an instance folder and remove its database entry."""
+        instances = self._load_instances()
+        instance = next(
+            (item for item in instances if item.get("id") == instance_id),
+            None,
+        )
 
-            # Clean up any remaining instance folder
-            instance_folder = (
-                self.instances_directory / instance["id"]
-            )
+        if instance is None:
+            raise ValueError("Instance not found.")
 
-            if instance_folder.is_dir():
-                shutil.rmtree(instance_folder)
+        instance_folder = self.instances_directory / str(instance_id)
 
-    # Update the database if anything was missing
-    if len(valid_instances) != len(instances):
+        # Refuse to delete anything outside the instances directory.
+        if instance_folder.resolve().parent != self.instances_directory.resolve():
+            raise ValueError("Invalid instance directory.")
 
-        self._save_instances(valid_instances)
+        if instance_folder.is_dir():
+            shutil.rmtree(instance_folder)
+        elif instance_folder.exists():
+            instance_folder.unlink()
 
-    return valid_instances
-
-
-def delete_instance(self, instance_id):
-
-    instances = self._load_instances()
-
-    # Find the instance we want to delete
-    instance = next(
-        (
-            item for item in instances
-            if item["id"] == instance_id
-        ),
-        None
-    )
-
-    if instance is None:
-        raise ValueError("Instance not found.")
-
-    # Find its directory
-    instance_folder = (
-        self.instances_directory / instance_id
-    )
-
-    # Make sure the folder is inside our instances directory
-    if instance_folder.resolve().parent != self.instances_directory.resolve():
-        raise ValueError("Invalid instance directory.")
-
-    # Delete the actual files
-    if instance_folder.exists():
-
-        shutil.rmtree(instance_folder)
-
-    # Remove the instance from the database
-    instances = [
-        item for item in instances
-        if item["id"] != instance_id
-    ]
-
-    self._save_instances(instances)
-
-    return True
-
+        remaining_instances = [
+            item for item in instances if item.get("id") != instance_id
+        ]
+        self._save_instances(remaining_instances)
+        return True
 
     def generate_fish_name(self, instances):
-
-        # Find names already in use
+        """Generate an unused random fish name."""
         used_names = {
-            instance["name"].casefold()
+            instance.get("name", "").casefold()
             for instance in instances
         }
 
-        # Pick a random fish name
         fish_name = random.choice(self.FISH_NAMES)
-
-        # Make sure the name is unique
         name = fish_name
         number = 2
 
         while name.casefold() in used_names:
-
             name = f"{fish_name} {number}"
             number += 1
 
         return name
 
     def create_instance(self, name=None):
-
-        # Load existing instances
+        """Create a new empty instance with a random fish name by default."""
         instances = self._load_instances()
 
-        # Generate a random fish name if no name was provided
         if name is None:
-
             name = self.generate_fish_name(instances)
-
         else:
-
             name = name.strip()
-
             if not name:
                 raise ValueError("Instance name cannot be empty.")
 
-        # Prevent duplicate names
         for instance in instances:
+            if instance.get("name", "").casefold() == name.casefold():
+                raise ValueError("An instance with this name already exists.")
 
-            if instance["name"].casefold() == name.casefold():
-
-                raise ValueError(
-                    "An instance with this name already exists."
-                )
-
-        # Generate a unique identifier
         instance_id = uuid4().hex[:8]
-
-        # Create the instance directories
-        instance_directory = (
-            self.instances_directory / instance_id
-        )
-
+        instance_directory = self.instances_directory / instance_id
         game_directory = instance_directory / "game"
 
-        game_directory.mkdir(
-            parents=True,
-            exist_ok=False
-        )
+        game_directory.mkdir(parents=True, exist_ok=False)
 
-        # Create the instance information
         new_instance = {
             "id": instance_id,
             "name": name,
             "minecraft_version": None,
             "loader": "Vanilla",
-            "created_at": datetime.now(
-                timezone.utc
-            ).isoformat(timespec="seconds"),
-            "game_directory": str(game_directory)
+            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "game_directory": str(game_directory),
         }
 
-        # Add the instance to our database
         instances.append(new_instance)
 
-        self._save_instances(instances)
+        try:
+            self._save_instances(instances)
+        except Exception:
+            # Avoid leaving an orphaned directory if saving the index fails.
+            if instance_directory.is_dir():
+                shutil.rmtree(instance_directory)
+            raise
 
         return new_instance
